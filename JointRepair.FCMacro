@@ -1,0 +1,624 @@
+# -*- coding: utf-8 -*-
+# JointRepair v1.0 for FreeCAD - Moment Arm Tools (payhip.com/MomentArmTools)
+#
+# Fixes Assembly-workbench joints that lost their faces or edges after you edited a part.
+# Editing a part (a new pad or pocket, a fillet, a re-imported STEP file, a part swapped for a new version)
+# can renumber its faces and edges. Joints that pointed at "Face6" then point at the wrong face or at nothing:
+# parts jump, or the joint shows "Broken link". JointRepair finds the same face/edge/vertex again (same plane,
+# same axis and radius, same point) and re-attaches the joint to it, keeping type, offsets, limits and name.
+#
+#   SNAPSHOT  run once BEFORE a risky edit. Stores what every joint points at, inside the document.
+#   REPAIR    run AFTER the edit. Re-attaches every joint whose face/edge changed, checks the result,
+#             puts back anything it can't prove is right. Also works without a snapshot for joints that
+#             show "Broken link" (less reliable: it then goes by where the joint was).
+#   DIAGNOSE  changes nothing. Lists every joint, and whether its references still match.
+#
+# Run: open the assembly, Macro > Macros... > JointRepair.FCMacro > Execute, pick the mode.
+# Keep jointrepair_core.py in the same folder. Undo with Edit > Undo (one step).
+# License: MIT, see LICENSE. Provided as is, without warranty. Built with AI assistance.
+#
+# ============================== YOUR SETTINGS ==============================
+SETTINGS = {
+    "mode": "ask",                 # "ask" (dialog), "snapshot", "repair" or "diagnose"
+    "lin_tol_mm": 0.001,           # same place = closer than this
+    "ang_tol_deg": 0.01,           # same direction = closer than this
+    "keep_joint_frame": True,      # face changed size: adjust the joint offset so the joint stays where it was
+    "find_replaced_parts": True,   # a deleted part's joints go to a part with the same label (a re-imported STEP)
+    "place_replaced_parts": True,  # put such a replacement part where the old one was before solving
+    "snapshot_after_repair": True, # refresh the snapshot when every joint is healthy after a repair
+    "move_tol_mm": 0.01,           # report parts that moved more than this during the repair
+    "restore_positions": True,     # before solving, put parts back where they were at the snapshot (undoes the jump
+                                   # the broken joints caused); parts added after the snapshot are not touched
+}
+# ===========================================================================
+
+import json
+import math
+import os
+import sys
+import time
+
+import FreeCAD as App
+import Part
+
+try:
+    import FreeCADGui as Gui
+    from PySide import QtGui, QtCore
+    HAVE_GUI = App.GuiUp
+except Exception:  # noqa
+    HAVE_GUI = False
+
+_here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else ""
+for _p in (App.getUserMacroDir(True), _here):
+    if _p:
+        while _p in sys.path:
+            sys.path.remove(_p)
+        sys.path.insert(0, _p)
+import importlib
+import jointrepair_core as core
+importlib.reload(core)
+
+TAG = "JointRepair"
+SNAP_PROP = "JointRepairSnapshot"
+
+
+def msg(text, error=False):
+    App.Console.PrintError(text + "\n") if error else App.Console.PrintMessage(text + "\n")
+    if HAVE_GUI:
+        (QtGui.QMessageBox.critical if error else QtGui.QMessageBox.information)(None, TAG, text)
+
+
+def t3(v):
+    return (float(v.x), float(v.y), float(v.z))
+
+
+def pq(plc):
+    q = plc.Rotation.Q
+    return (t3(plc.Base), (float(q[0]), float(q[1]), float(q[2]), float(q[3])))
+
+
+def plc_from(p):
+    return App.Placement(App.Vector(*p[0]), App.Rotation(*p[1]))
+
+
+# ----------------------------------------------------------------------------- geometry signatures
+def element_signature(elt):
+    """Signature of a Face/Edge/Vertex in the moving part's own frame (see core.same_carrier)."""
+    if elt is None or elt.isNull():
+        return None
+    st = elt.ShapeType
+    if st == "Vertex":
+        p = t3(elt.Point)
+        return {"kind": "Vertex", "geom": "Point", "p": p, "com": p, "size": 0.0}
+    if st == "Edge":
+        c = elt.Curve
+        tid = c.TypeId
+        sig = {"kind": "Edge", "com": t3(elt.CenterOfMass), "size": float(elt.Length)}
+        if tid in ("Part::GeomLine", "Part::GeomLineSegment"):
+            d = c.Direction
+            sig.update(geom="Line", d=t3(d), p=t3(elt.Vertexes[0].Point) if elt.Vertexes else t3(c.Location))
+        elif tid in ("Part::GeomCircle", "Part::GeomArcOfCircle"):
+            sig.update(geom="Circle", c=t3(c.Center), d=t3(c.Axis), r=float(c.Radius))
+        else:
+            sig.update(geom="Other")
+        return sig
+    if st == "Face":
+        s = elt.Surface
+        tid = s.TypeId
+        sig = {"kind": "Face", "com": t3(elt.CenterOfMass), "size": float(elt.Area)}
+        if tid == "Part::GeomPlane":
+            sig.update(geom="Plane", n=t3(s.Axis), p=t3(s.Position))
+        elif tid == "Part::GeomCylinder":
+            sig.update(geom="Cylinder", d=t3(s.Axis), p=t3(s.Center), r=float(s.Radius))
+        elif tid == "Part::GeomSphere":
+            sig.update(geom="Sphere", c=t3(s.Center), r=float(s.Radius))
+        elif tid == "Part::GeomCone":
+            sig.update(geom="Cone", c=t3(s.Apex), d=t3(s.Axis), r=float(s.SemiAngle))
+        elif tid == "Part::GeomToroid":
+            sig.update(geom="Torus", c=t3(s.Center), d=t3(s.Axis), r=float(s.MajorRadius), r2=float(s.MinorRadius))
+        else:
+            sig.update(geom="Other")
+        return sig
+    return None
+
+
+def get_shape(obj, sub):
+    try:
+        s = Part.getShape(obj, sub, needSubElement=True, transform=False)
+    except Exception:  # noqa
+        return None
+    if s is None or s.isNull():
+        return None
+    return s
+
+
+def get_element(obj, prefix, name):
+    """The element itself, or None when the name no longer exists."""
+    if not name:
+        return None
+    whole = get_shape(obj, prefix)
+    if whole is None:
+        return None
+    kind = core.element_kind(name)
+    if not kind:
+        return None
+    i = int(name[len(kind):]) - 1
+    lst = {"Face": whole.Faces, "Edge": whole.Edges, "Vertex": whole.Vertexes}[kind]
+    if i < 0 or i >= len(lst):
+        return None
+    return lst[i]
+
+
+def candidates(obj, prefix, kind):
+    whole = get_shape(obj, prefix)
+    if whole is None:
+        return []
+    lst = {"Face": whole.Faces, "Edge": whole.Edges, "Vertex": whole.Vertexes}.get(kind, [])
+    return [("%s%d" % (kind, i + 1), element_signature(e)) for i, e in enumerate(lst)]
+
+
+# ----------------------------------------------------------------------------- assembly access
+def find_assemblies(doc):
+    return [o for o in doc.Objects if o.TypeId == "Assembly::AssemblyObject"]
+
+
+def joints_of(asm, UtilsAssembly):
+    jg = UtilsAssembly.getJointGroup(asm)
+    if jg is None:
+        return []
+    return [o for o in jg.Group if hasattr(o, "JointType") and hasattr(o, "Reference1")]
+
+
+def moving_parts(asm, UtilsAssembly):
+    try:
+        return UtilsAssembly.getMovablePartsWithin(asm)
+    except Exception:  # noqa
+        return [o for o in asm.Group if hasattr(o, "Placement")]
+
+
+def ref_of(joint, k):
+    r = getattr(joint, "Reference%d" % k, None)
+    if r is None or len(r) != 2 or r[0] is None:
+        return None
+    return (r[0], list(r[1]))
+
+
+def side_record(joint, k):
+    """What one side of a joint points at, in the moving part's frame."""
+    ref = ref_of(joint, k)
+    if ref is None:
+        return None
+    obj, subs = ref
+    rec = {"part": obj.Name, "label": obj.Label, "subs": subs, "sigs": [], "jcs": pq(getattr(joint, "Placement%d" % k)),
+           "detach": bool(getattr(joint, "Detach%d" % k, False))}
+    for s in subs:
+        rec["sigs"].append(element_signature(get_shape(obj, s)) if not core.is_broken_sub(s) else None)
+    return rec
+
+
+# ----------------------------------------------------------------------------- snapshot
+def take_snapshot(asm, UtilsAssembly):
+    data = {"tool": TAG, "version": core.VERSION, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "joints": {}, "parts": {}}
+    problems = []
+    for j in joints_of(asm, UtilsAssembly):
+        sides = [side_record(j, 1), side_record(j, 2)]
+        for k, s in enumerate(sides):
+            if s and any(sig is None for sig in s["sigs"]):
+                problems.append("%s: side %d is already broken - fix it first, the snapshot keeps its last known place" % (j.Label, k + 1))
+        data["joints"][j.Name] = {"label": j.Label, "type": j.JointType, "sides": sides}
+    for p in moving_parts(asm, UtilsAssembly):
+        data["parts"][p.Name] = {"label": p.Label, "plc": pq(p.Placement)}
+    return data, problems
+
+
+def store_snapshot(asm, data):
+    if SNAP_PROP not in asm.PropertiesList:
+        asm.addProperty("App::PropertyString", SNAP_PROP, TAG, "JointRepair snapshot (what each joint points at)")
+        try:
+            asm.setPropertyStatus(SNAP_PROP, "Hidden")
+        except Exception:  # noqa
+            pass
+    setattr(asm, SNAP_PROP, json.dumps(data, separators=(",", ":")))
+
+
+def load_snapshot(asm):
+    if SNAP_PROP not in asm.PropertiesList:
+        return None
+    try:
+        return json.loads(getattr(asm, SNAP_PROP))
+    except Exception:  # noqa
+        return None
+
+
+# ----------------------------------------------------------------------------- analysis of one side
+def jcs_for(joint, ref, k):
+    try:
+        return pq(joint.Proxy.findPlacement(joint, ref, k - 1))
+    except Exception:  # noqa
+        return None
+
+
+def check_side(joint, k, old, cfg):
+    """Returns dict(status=..., ...). status: ok / changed / broken / missing_part / empty."""
+    lin, ang = cfg["lin_tol_mm"], math.radians(cfg["ang_tol_deg"])
+    ref = ref_of(joint, k)
+    if ref is None:
+        return {"status": "missing_part", "why": "its part '%s' was deleted" % old["label"]} if old else {"status": "empty"}
+    obj, subs = ref
+    if old and old["part"] != obj.Name:
+        return {"status": "changed", "why": "points at a different part than at the snapshot"}
+    for i, s in enumerate(subs):
+        if core.is_broken_sub(s):
+            return {"status": "broken", "why": "broken link (%s)" % s}
+        prefix, name, _m = core.split_sub(s)
+        cur = element_signature(get_shape(obj, s)) if name else None
+        if cur is None and name:
+            return {"status": "broken", "why": "%s no longer exists" % name}
+        if old and i < len(old["sigs"]) and old["sigs"][i] is not None and cur is not None:
+            if not core.identical(old["sigs"][i], cur, lin, ang):
+                why = "%s is now a different %s" % (name, cur["kind"].lower())
+                if core.same_carrier(old["sigs"][i], cur, lin, ang):
+                    why = "%s changed size but is on the same carrier" % name
+                    return {"status": "resized", "why": why}
+                return {"status": "changed", "why": why}
+    if old and not old.get("detach"):
+        now = jcs_for(joint, ref, k)
+        if now is not None and not core.plc_close(now, old["jcs"], lin, ang):
+            d = core.plc_delta(now, old["jcs"])
+            return {"status": "changed", "why": "the joint point moved %.3f mm / %.2f deg" % (d[0], d[1])}
+    return {"status": "ok"}
+
+
+def find_replacement(asm, UtilsAssembly, old, used):
+    parts = moving_parts(asm, UtilsAssembly)
+    for p in parts:
+        if p.Name == old["part"]:
+            return p, "same part"
+    base = old["label"].rstrip("0123456789").rstrip("_ .-")
+    same = [p for p in parts if p.Label == old["label"] and p.Name not in used]
+    if len(same) != 1:
+        same = [p for p in parts if p.Label.rstrip("0123456789").rstrip("_ .-") == base and p.Name not in used]
+    if len(same) == 1:
+        return same[0], "replacement '%s'" % same[0].Label
+    return None, ("%d parts named like '%s'" % (len(same), old["label"]) if same else "no part named '%s'" % old["label"])
+
+
+def vertex_options(obj, prefix, elt_name, vtx_sub_old):
+    """Possible second subnames for a candidate element: itself, or its own vertices/edges."""
+    _p, vname, _m = core.split_sub(vtx_sub_old) if vtx_sub_old else ("", "", False)
+    kind = core.element_kind(vname)
+    if not vname or kind == core.element_kind(elt_name):
+        return [elt_name]
+    elt = get_element(obj, prefix, elt_name)
+    whole = get_shape(obj, prefix)
+    if elt is None or whole is None:
+        return [elt_name]
+    out = []
+    # separate getShape calls return separate copies, so compare by position, not isSame()
+    tol = 1e-7
+    if kind == "Vertex":
+        pts = [v.Point for v in elt.Vertexes]
+        for i, v in enumerate(whole.Vertexes):
+            if any((v.Point - p).Length < tol for p in pts):
+                out.append("Vertex%d" % (i + 1))
+    elif kind == "Edge":
+        keys = [(e.CenterOfMass, e.Length) for e in elt.Edges]
+        for i, e in enumerate(whole.Edges):
+            if any((e.CenterOfMass - c).Length < tol and abs(e.Length - L) < tol for c, L in keys):
+                out.append("Edge%d" % (i + 1))
+    return out or [elt_name]
+
+
+def solve_side(joint, k, old, cfg, asm, UtilsAssembly, used_parts):
+    """Find new references for side k. Returns (new_ref or None, note, new_offset or None)."""
+    lin, ang = cfg["lin_tol_mm"], math.radians(cfg["ang_tol_deg"])
+    ref = ref_of(joint, k)
+    replaced = None
+    if ref is None:
+        if not old or not cfg["find_replaced_parts"]:
+            return None, "the part of this side was deleted", None
+        obj, how = find_replacement(asm, UtilsAssembly, old, used_parts)
+        if obj is None:
+            return None, "the part '%s' was deleted, and %s" % (old["label"], how), None
+        subs = list(old["subs"])
+        replaced = obj
+    else:
+        obj, subs = ref
+    target_jcs = old["jcs"] if old else pq(getattr(joint, "Placement%d" % k))
+    detach = old["detach"] if old else bool(getattr(joint, "Detach%d" % k, False))
+
+    # element sub (index 0) and its point sub (index 1)
+    prefix, ename, _m = core.split_sub(subs[0])
+    if get_shape(obj, prefix) is None:
+        prefix = ""
+    kind = core.element_kind(ename)
+    if not kind:
+        return None, "can't tell what kind of element '%s' was" % subs[0], None
+    cands = candidates(obj, prefix, kind)
+    tried = []
+    if old and old["sigs"] and old["sigs"][0] is not None:
+        status, name, info = core.pick(old["sigs"][0], cands, lin, ang)
+        if status in ("identical", "same_carrier"):
+            tried = [name]
+        elif status == "ambiguous":
+            tried = info
+        else:
+            return None, "no %s on '%s' lies where the old one was (the geometry moved or changed) - fix by hand" % (kind.lower(), obj.Label), None
+    else:
+        tried = [n for n, _s in cands]      # no snapshot: test every element by where the joint was
+
+    exact, comp = [], []
+    off_old = App.Placement(getattr(joint, "Offset%d" % k, App.Placement()))
+    for name in tried:
+        vopts = vertex_options(obj, prefix, name, subs[1] if len(subs) > 1 else None)
+        if old and len(old["subs"]) > 1 and old["sigs"][1] is not None and core.split_sub(old["subs"][1])[1] != core.split_sub(old["subs"][0])[1]:
+            # the snapshot knows the point element too: prefer the identical one
+            vk = old["sigs"][1]["kind"]
+            vc = [(n, s) for n, s in candidates(obj, prefix, vk) if n in vopts]
+            st, vn, vinfo = core.pick(old["sigs"][1], vc, lin, ang)
+            vopts = [vn] if vn else (vinfo or vopts)
+        for vn in vopts:
+            new_ref = (obj, [prefix + name, prefix + vn] if len(subs) > 1 else [prefix + name])
+            if detach:
+                exact.append(new_ref)
+                continue
+            j = jcs_for(joint, new_ref, k)
+            if j is None:
+                continue
+            if core.plc_close(j, target_jcs, lin, ang):
+                exact.append(new_ref)
+            elif cfg["keep_joint_frame"] and (old or (core.plc_delta(j, target_jcs)[0] <= lin and
+                                                       core.parallel(core.quat_rotate(j[1], (0, 0, 1)),
+                                                                     core.quat_rotate(target_jcs[1], (0, 0, 1)), ang))):
+                # (without a snapshot only when the point is exactly where the joint was and the axis is parallel:
+                #  FreeCAD sometimes rebuilds a face with its surface turned the other way round)
+                # same face/edge (same carrier), but the point FreeCAD derives from it moved (the face changed size):
+                # change the joint's attachment offset so the joint frame stays exactly where it was.
+                raw = plc_from(j) * off_old.inverse()
+                new_off = raw.inverse() * plc_from(target_jcs)
+                comp.append((new_ref, new_off, core.plc_delta(j, target_jcs)[0]))
+    note_r = ""
+    if replaced is not None:
+        note_r = " on replacement part '%s'" % replaced.Label
+    if exact:
+        r = exact[0]
+        if replaced is not None:
+            used_parts.add(replaced.Name)
+        extra = "" if len(exact) == 1 else " (%d equivalent choices, all with the same joint frame)" % len(exact)
+        return r, "re-attached to %s%s%s" % (", ".join(r[1]), note_r, extra), None
+    if comp:
+        r, off, dmm = comp[0]
+        if replaced is not None:
+            used_parts.add(replaced.Name)
+        why = ("the face changed size: joint offset adjusted by %.3f mm" % dmm if dmm > lin else
+               "the face was rebuilt facing the other way: joint offset turned to match")
+        return r, "re-attached to %s%s; %s, so the joint stays where it was" % (", ".join(r[1]), note_r, why), off
+    if old:
+        return None, "found the same %s, but could not rebuild the joint frame - fix this joint by hand" % kind.lower(), None
+    return None, "nothing on '%s' matches where the joint was" % obj.Label, None
+
+
+# ----------------------------------------------------------------------------- the modes
+def ask_mode():
+    box = QtGui.QMessageBox()
+    box.setWindowTitle(TAG)
+    box.setText("JointRepair %s\n\nSNAPSHOT before you edit a part, REPAIR after the edit.\nDIAGNOSE changes nothing." % core.VERSION)
+    b1 = box.addButton("Snapshot", QtGui.QMessageBox.ActionRole)
+    b2 = box.addButton("Repair", QtGui.QMessageBox.ActionRole)
+    b3 = box.addButton("Diagnose", QtGui.QMessageBox.ActionRole)
+    box.addButton(QtGui.QMessageBox.Cancel)
+    (box.exec if hasattr(box, "exec") else box.exec_)()
+    c = box.clickedButton()
+    return {b1: "snapshot", b2: "repair", b3: "diagnose"}.get(c)
+
+
+def write_report(doc, lines):
+    text = "\n".join(lines) + "\n"
+    folder = os.path.dirname(doc.FileName) if doc.FileName else App.getUserAppDataDir()
+    path = os.path.join(folder, "JointRepair_Report.txt")
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except Exception:  # noqa
+        path = ""
+    return path, text
+
+
+def main(mode=None, cfg_over=None):
+    cfg = dict(SETTINGS)
+    cfg.update(cfg_over or {})
+    doc = App.ActiveDocument
+    if doc is None:
+        msg("Open an assembly first.", True)
+        return None
+    try:
+        import UtilsAssembly
+    except Exception as ex:  # noqa
+        msg("The Assembly workbench is not available in this FreeCAD (%s). JointRepair needs FreeCAD 1.0 or newer." % ex, True)
+        return None
+    asms = find_assemblies(doc)
+    if not asms:
+        msg("No Assembly found in this document.", True)
+        return None
+    mode = mode or cfg["mode"]
+    if mode == "ask":
+        mode = ask_mode() if HAVE_GUI else "diagnose"
+    if not mode:
+        return None
+
+    lines = ["", "=" * 70, "JointRepair %s - %s - %s - %s" % (core.VERSION, mode.upper(), doc.Label, time.strftime("%Y-%m-%d %H:%M:%S"))]
+    result = {"mode": mode, "assemblies": []}
+    t0 = time.time()
+
+    if mode == "snapshot":
+        n = 0
+        doc.openTransaction("JointRepair snapshot")
+        for asm in asms:
+            data, problems = take_snapshot(asm, UtilsAssembly)
+            store_snapshot(asm, data)
+            n += len(data["joints"])
+            lines.append("%s: snapshot of %d joints, %d parts" % (asm.Label, len(data["joints"]), len(data["parts"])))
+            lines += ["  WARNING " + p for p in problems]
+            result["assemblies"].append({"label": asm.Label, "joints": len(data["joints"]), "problems": problems})
+        doc.commitTransaction()
+        path, _ = write_report(doc, lines)
+        msg("Snapshot stored for %d joint(s). Save the file, make your edit, then run JointRepair > Repair." % n)
+        result["report"] = path
+        return result
+
+    total_fixed = total_bad = total_left = 0
+    if mode == "repair":
+        doc.openTransaction("JointRepair")
+    try:
+        for asm in asms:
+            snap = load_snapshot(asm)
+            jlist = joints_of(asm, UtilsAssembly)
+            lines.append("%s: %d joints, snapshot: %s" % (asm.Label, len(jlist), snap["time"] if snap else "none (only broken links can be repaired)"))
+            before = {p.Name: App.Placement(p.Placement) for p in moving_parts(asm, UtilsAssembly)}
+            info = {"label": asm.Label, "joints": [], "moved": [], "solve": None}
+            fixed_any = False
+            used_parts = set()
+            undo_list = []
+            for j in jlist:
+                old_j = (snap or {}).get("joints", {}).get(j.Name)
+                row = {"joint": j.Label, "type": j.JointType, "sides": []}
+                new_refs = {}
+                for k in (1, 2):
+                    old = old_j["sides"][k - 1] if old_j and old_j.get("sides") else None
+                    st = check_side(j, k, old, cfg)
+                    side = {"status": st["status"], "why": st.get("why", "")}
+                    if st["status"] in ("broken", "changed", "resized", "missing_part"):
+                        if snap is None and st["status"] not in ("broken",):
+                            side["action"] = "left alone (no snapshot)"
+                        elif mode == "repair":
+                            nr, note, noff = solve_side(j, k, old, cfg, asm, UtilsAssembly, used_parts)
+                            side["action"] = note
+                            if nr is not None:
+                                new_refs[k] = (nr, noff)
+                        else:
+                            side["action"] = "would repair" if old or st["status"] == "broken" else ""
+                    row["sides"].append(side)
+                bad = [s for s in row["sides"] if s["status"] not in ("ok", "empty")]
+                if bad:
+                    total_bad += 1
+                if mode == "repair" and new_refs:
+                    saved = {k: (getattr(j, "Reference%d" % k), App.Placement(getattr(j, "Placement%d" % k)),
+                                 App.Placement(getattr(j, "Offset%d" % k))) for k in (1, 2)}
+                    try:
+                        for k, (nr, noff) in new_refs.items():
+                            if old_j and ref_of(j, k) is None and cfg["place_replaced_parts"]:
+                                old_p = (snap or {}).get("parts", {}).get(old_j["sides"][k - 1]["part"])
+                                if old_p:
+                                    nr[0].Placement = plc_from(old_p["plc"])
+                            if noff is not None:
+                                setattr(j, "Offset%d" % k, noff)
+                            setattr(j, "Reference%d" % k, nr)
+                            if not getattr(j, "Detach%d" % k, False):
+                                setattr(j, "Placement%d" % k, j.Proxy.findPlacement(j, nr, k - 1))
+                        row["repaired"] = True
+                        undo_list.append((j, saved, row))
+                        fixed_any = True
+                        total_fixed += 1
+                    except Exception as ex:  # noqa
+                        for k, (r, p, o) in saved.items():
+                            setattr(j, "Offset%d" % k, o)
+                            setattr(j, "Reference%d" % k, r)
+                            setattr(j, "Placement%d" % k, p)
+                        row["repaired"] = False
+                        row["sides"].append({"status": "error", "why": str(ex)})
+                if bad and not row.get("repaired"):
+                    total_left += 1
+                info["joints"].append(row)
+            if mode == "repair" and fixed_any:
+                if snap is not None and cfg["restore_positions"]:
+                    grounded = set()
+                    for g in UtilsAssembly.getJointGroup(asm).Group:
+                        o = getattr(g, "ObjectToGround", None)
+                        if o is not None:
+                            grounded.add(o.Name)
+                    for p in moving_parts(asm, UtilsAssembly):
+                        sp = snap.get("parts", {}).get(p.Name)
+                        if sp and p.Name not in grounded:
+                            p.Placement = plc_from(sp["plc"])
+                try:
+                    info["solve"] = asm.solve()
+                except Exception as ex:  # noqa
+                    info["solve"] = "error: %s" % ex
+                doc.recompute()
+                if info["solve"] != 0:
+                    # the solver rejected the repaired joints: put everything back as it was
+                    for jj, saved, row in undo_list:
+                        for k, (r, p, o) in saved.items():
+                            setattr(jj, "Offset%d" % k, o)
+                            setattr(jj, "Reference%d" % k, r)
+                            setattr(jj, "Placement%d" % k, p)
+                        row["repaired"] = False
+                        row["sides"].append({"status": "reverted", "why": "the solver failed with the repaired joints, so all repairs in this assembly were undone"})
+                    for p in moving_parts(asm, UtilsAssembly):
+                        if p.Name in before:
+                            p.Placement = before[p.Name]
+                    total_fixed -= len(undo_list)
+                    total_left += len(undo_list)
+                    doc.recompute()
+                for p in moving_parts(asm, UtilsAssembly):
+                    b = before.get(p.Name)
+                    if b is None:
+                        continue
+                    d = (p.Placement.Base - b.Base).Length
+                    ref_snap = (snap or {}).get("parts", {}).get(p.Name)
+                    back = ""
+                    if ref_snap:
+                        ds = core.dist(t3(p.Placement.Base), tuple(ref_snap["plc"][0]))
+                        back = " (now %.3f mm from its snapshot position)" % ds
+                    if d > cfg["move_tol_mm"]:
+                        info["moved"].append("%s moved %.3f mm%s" % (p.Label, d, back))
+            result["assemblies"].append(info)
+
+            # report lines for this assembly
+            for row in info["joints"]:
+                tag = "OK      "
+                if any(s["status"] not in ("ok", "empty") for s in row["sides"]):
+                    if mode == "repair":
+                        tag = "REPAIRED" if row.get("repaired") else "LEFT    "
+                    else:
+                        tag = "BROKEN  "
+                lines.append("  %s %-28s %s" % (tag, row["joint"], row["type"]))
+                for k, s in enumerate(row["sides"]):
+                    if s["status"] not in ("ok", "empty"):
+                        lines.append("           side %d: %s%s" % (k + 1, s.get("why", s["status"]),
+                                                                ("  ->  " + s["action"]) if s.get("action") else ""))
+            if info["solve"] is not None:
+                lines.append("  solver: %s" % ("solved" if info["solve"] == 0 else "FAILED (%s) - check the joints listed above" % info["solve"]))
+            if info["moved"]:
+                lines.append("  parts that moved:")
+                lines += ["    " + m for m in info["moved"]]
+
+            if mode == "repair" and cfg["snapshot_after_repair"] and snap is not None and info["solve"] in (0, None):
+                healthy = all(check_side(j, k, None, cfg)["status"] in ("ok", "empty")
+                              for j in joints_of(asm, UtilsAssembly) for k in (1, 2))
+                if healthy and total_left == 0:
+                    data, _p = take_snapshot(asm, UtilsAssembly)
+                    store_snapshot(asm, data)
+                    lines.append("  snapshot refreshed (every joint healthy)")
+        if mode == "repair":
+            doc.commitTransaction()
+    except Exception:
+        if mode == "repair":
+            doc.abortTransaction()
+        raise
+
+    lines.append("Run time %.1f s" % (time.time() - t0))
+    path, text = write_report(doc, lines)
+    result.update(fixed=total_fixed, bad=total_bad, left=total_left, report=path, text=text)
+    if mode == "diagnose":
+        summary = "%d joint(s) need repair." % total_bad if total_bad else "All joints match."
+    else:
+        summary = "%d joint(s) repaired, %d left for you to fix by hand." % (total_fixed, total_left)
+        if total_bad == 0:
+            summary = "Nothing to repair: every joint still points at the right geometry."
+    msg(summary + ("\n\nDetails: " + path if path else ""))
+    return result
+
+
+if __name__ == "__main__":
+    main()
